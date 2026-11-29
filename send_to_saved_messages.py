@@ -96,7 +96,7 @@ if __name__ == "__main__":
         if sys.argv[1:] == ["pair"]:
             asyncio.run(pair())
         elif sys.argv[1:] == ["send"]:
-            asyncio.run(send(json.load(sys.stdin)))
+            asyncio.run(send(json.loads(sys.stdin.buffer.read().decode("utf-8-sig"))))
         else:
             raise RuntimeError(f"Run Send-ToPhone.ps1 to send, or {PAIR_COMMAND} to sign in.")
     except (KeyboardInterrupt, EOFError):
