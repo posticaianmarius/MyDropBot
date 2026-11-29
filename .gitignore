@@ -2,3 +2,5 @@
 .env.*
 telegram.json
 codex-chat.txt
+saved-messages.dpapi
+__pycache__/

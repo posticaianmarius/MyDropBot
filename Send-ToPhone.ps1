@@ -1,6 +1,7 @@
 [CmdletBinding(DefaultParameterSetName = 'Send')]
 param(
     [Parameter(Mandatory, ParameterSetName = 'Pair')][switch]$Pair,
+    [Parameter(Mandatory, ParameterSetName = 'PairSavedMessages')][switch]$PairSavedMessages,
     [Parameter(Mandatory, ParameterSetName = 'Message')][string]$Message,
     [Parameter(Mandatory, Position = 0, ParameterSetName = 'Send')][string]$Path,
     [Parameter(ParameterSetName = 'Send')][string]$Caption,
@@ -11,6 +12,10 @@ $ErrorActionPreference = 'Stop'
 $configDirectory = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'MyDropBot'
 $configPath = Join-Path $configDirectory 'telegram.json'
 $envPath = Join-Path $configDirectory '.env'
+$savedMessagesPath = Join-Path $configDirectory 'saved-messages.dpapi'
+$savedMessagesEnvironment = Join-Path $configDirectory 'saved-messages-venv'
+$savedMessagesPython = Join-Path $savedMessagesEnvironment 'Scripts\python.exe'
+$savedMessagesScript = Join-Path $PSScriptRoot 'send_to_saved_messages.py'
 $tokenPattern = '^[0-9]+:[A-Za-z0-9_-]+$'
 
 function Get-TelegramEnvToken {
@@ -96,7 +101,7 @@ function Connect-Telegram {
 }
 
 function Get-TelegramDestination {
-    if(!(Test-Path -LiteralPath $configPath -PathType Leaf)) { throw 'MyDropBot is not paired. Run Pair-MyDropBot.cmd first.' }
+    if(!(Test-Path -LiteralPath $configPath -PathType Leaf)) { throw 'MyDropBot is not paired. Run Pair-SavedMessages.cmd for Saved Messages or Pair-MyDropBot.cmd for the bot.' }
     $token = Get-TelegramEnvToken
     $savedToken = $null
     try {
@@ -142,6 +147,52 @@ function Get-TelegramPhotoMediaType($Stream) {
     }
 }
 
+function Get-TelegramFileMediaType($File, $Stream) {
+    if(!$AsFile -and $File.Extension -ieq '.mp4') { return 'video/mp4' }
+    if(!$AsFile -and $File.Extension -in '.jpg', '.jpeg', '.png') {
+        $photoMediaType = Get-TelegramPhotoMediaType $Stream
+        if($photoMediaType) { return $photoMediaType }
+    }
+    return 'application/octet-stream'
+}
+
+function Connect-SavedMessages {
+    if(!(Test-Path -LiteralPath $savedMessagesPython -PathType Leaf)) {
+        if(Get-Command py.exe -ErrorAction SilentlyContinue) { & py.exe -3 -m venv $savedMessagesEnvironment }
+        elseif(Get-Command python.exe -ErrorAction SilentlyContinue) { & python.exe -m venv $savedMessagesEnvironment }
+        else { throw 'Install Python 3.11 or newer for Windows, then rerun Pair-SavedMessages.cmd.' }
+        if($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $savedMessagesPython -PathType Leaf)) { throw 'Could not create the Saved Messages Python environment.' }
+    }
+    & $savedMessagesPython -m pip --disable-pip-version-check install -r (Join-Path $PSScriptRoot 'requirements-saved-messages.txt')
+    if($LASTEXITCODE -ne 0) { throw 'Could not install the Saved Messages dependencies.' }
+    & $savedMessagesPython -X utf8 -u $savedMessagesScript pair
+    if($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+}
+
+function Send-SavedMessages {
+    if(!(Test-Path -LiteralPath $savedMessagesPython -PathType Leaf)) { throw 'The Saved Messages Python environment is missing. Run Pair-SavedMessages.cmd to restore it.' }
+    $previousEncoding = $OutputEncoding
+    $stream = $null
+    try {
+        if($PSCmdlet.ParameterSetName -eq 'Message') {
+            if([string]::IsNullOrWhiteSpace($Message)) { throw 'Enter a message to send.' }
+            $payload = @{ message = $Message }
+        } else {
+            $file = Get-Item -LiteralPath $Path
+            if($file -isnot [IO.FileInfo]) { throw 'Choose a file to send.' }
+            $stream = $file.OpenRead()
+            if($stream.Length -eq 0) { throw 'The file is empty.' }
+            $payload = @{ path = $file.FullName; caption = $Caption; mediaType = (Get-TelegramFileMediaType $file $stream) }
+        }
+        $OutputEncoding = [Text.UTF8Encoding]::new($false)
+        ConvertTo-Json -InputObject $payload -Compress | & $savedMessagesPython -X utf8 -u $savedMessagesScript send
+        if($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    } finally {
+        $OutputEncoding = $previousEncoding
+        if($null -ne $stream) { $stream.Dispose() }
+    }
+}
+
 function Send-TelegramFile {
     $file = Get-Item -LiteralPath $Path
     if($file -isnot [IO.FileInfo]) { throw 'Choose a file to send.' }
@@ -152,18 +203,13 @@ function Send-TelegramFile {
         if($stream.Length -gt 50MB) { throw 'Telegram bot uploads are limited to 50 MB. Choose a smaller file or render a smaller video preview.' }
         $field = 'document'
         $method = 'sendDocument'
-        $mediaType = 'application/octet-stream'
-        if(!$AsFile -and $file.Extension -ieq '.mp4') {
+        $mediaType = Get-TelegramFileMediaType $file $stream
+        if($mediaType -eq 'video/mp4') {
             $field = 'video'
             $method = 'sendVideo'
-            $mediaType = 'video/mp4'
-        } elseif(!$AsFile -and $file.Extension -in '.jpg', '.jpeg', '.png') {
-            $photoMediaType = Get-TelegramPhotoMediaType $stream
-            if($photoMediaType) {
-                $field = 'photo'
-                $method = 'sendPhoto'
-                $mediaType = $photoMediaType
-            }
+        } elseif($mediaType -in 'image/jpeg', 'image/png') {
+            $field = 'photo'
+            $method = 'sendPhoto'
         }
         $body = [Net.Http.MultipartFormDataContent]::new()
         try {
@@ -183,6 +229,8 @@ function Send-TelegramFile {
 
 $client = $null
 try {
+    if($PairSavedMessages) { Connect-SavedMessages; return }
+    if(!$Pair -and (Test-Path -LiteralPath $savedMessagesPath -PathType Leaf)) { Send-SavedMessages; return }
     Import-Module (Join-Path $PSHOME 'Modules\Microsoft.PowerShell.Security\Microsoft.PowerShell.Security.psd1')
     Add-Type -AssemblyName System.Net.Http
     $handler = [Net.Http.HttpClientHandler]::new()
